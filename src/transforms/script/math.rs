@@ -32,9 +32,8 @@
 //! `counts`, `peaks` — which are integers because they are.
 
 use rhai::{Array, Dynamic, Engine, EvalAltResult, FLOAT, INT, Map};
-use serde_json::Value;
 
-use super::value::{from_dynamic, to_dynamic};
+use super::value::{field_of, from_dynamic};
 use crate::stats;
 
 type Fallible<T> = Result<T, Box<EvalAltResult>>;
@@ -104,18 +103,14 @@ fn fit(fit: Option<stats::Fit>) -> Dynamic {
 #[allow(clippy::too_many_lines, reason = "one registration per builtin, in the declaration's order")]
 pub fn register(engine: &mut Engine) {
     // ── the bridge ──────────────────────────────────────────────────────────
-    // Bound to `fields::get`, as `field()` is, so a path here means what it
-    // means everywhere — including the rule that an exact key beats a path.
-    engine.register_fn("pluck", |batch: Array, path: &str| -> Array {
+    // The same rule as `field()`, so a path here means what it means
+    // everywhere — including the rule that an exact key beats a path. And by
+    // reference for the same reason: by value is a copy of the whole batch.
+    engine.register_fn("pluck", |batch: &mut Array, path: &str| -> Array {
         batch
             .iter()
-            .filter_map(|message| {
-                let value = from_dynamic(message).ok()?;
-                match crate::fields::get(&value, path) {
-                    Some(Value::Null) | None => None,
-                    Some(found) => Some(to_dynamic(found)),
-                }
-            })
+            .filter_map(|message| field_of(message, path))
+            .filter(|found| !found.is_unit())
             .collect()
     });
 

@@ -14,6 +14,14 @@ history, not here.
 
 ## Unreleased
 
+### Changed
+
+- **Scripts run faster**: nearly twice as fast for one that only emits what it
+  was given, and more for one that uses `field()`. `field()` and `pluck()` no
+  longer convert the whole message to read one field of it, so they also find a
+  field that sits beside one a message can't hold (a `NaN`, say). They used to
+  come back empty.
+
 ## 0.2.4 — 2026-10-31
 
 **Patch**: additions, fixes and dependency updates. Every config that loaded

@@ -45,7 +45,7 @@ use serde_json::Value;
 
 use super::error::{ScriptError, position_of, strip_position};
 use super::modules;
-use super::value::{from_dynamic, to_dynamic};
+use super::value::{field_of, from_dynamic, to_dynamic};
 use crate::inputs::MessageBatch;
 
 /// How many rhai operations one run of a script may take when the config does
@@ -345,9 +345,10 @@ fn build_engine(
     });
 
     // ── field paths ─────────────────────────────────────────────────────────
-    // Bound to `fields::get` rather than reimplemented, so a dotted path means
-    // in a script exactly what it means in a `filter`, a `reduce` or a `map` —
-    // including the rule that an exact key beats a path. Native rhai indexing
+    // The rule is `fields::get`'s, so a dotted path means in a script exactly
+    // what it means in a `filter`, a `reduce` or a `map` — including that an
+    // exact key beats a path. `value::field_of` is where the two are held
+    // together. Native rhai indexing
     // (`msg.a.b`) is still there and is what most scripts will use; this is for
     // the paths those cannot spell: the ones whose segments are chosen at
     // runtime, and the literal dotted keys an `envelope` writes.
@@ -357,11 +358,11 @@ fn build_engine(
     // so a function by that name is shadowed by the built-in for exactly the
     // messages it was added to reach. It looked like it worked, because an
     // exact key still resolved.
-    engine.register_fn("field", |message: Dynamic, path: &str| -> Dynamic {
-        match from_dynamic(&message) {
-            Ok(value) => crate::fields::get(&value, path).map_or(Dynamic::UNIT, to_dynamic),
-            Err(_) => Dynamic::UNIT,
-        }
+    //
+    // The message is taken by reference, which is what `&mut` means to rhai:
+    // by value it would be copied whole for every field read out of it.
+    engine.register_fn("field", |message: &mut Dynamic, path: &str| -> Dynamic {
+        field_of(message, path).unwrap_or(Dynamic::UNIT)
     });
 
     // ── the clock ───────────────────────────────────────────────────────────
@@ -947,6 +948,44 @@ mod tests {
     }
 
     // ── the host functions ──────────────────────────────────────────────────
+
+    /// `field` and `pluck` read a message without taking it, from wherever a
+    /// script is holding one — a constant, something captured, a call's result.
+    #[test]
+    fn reading_a_field_leaves_the_message_alone() -> anyhow::Result<()> {
+        let out = one(
+            r#"
+            const FIXED = #{ a: #{ b: 1 } };
+            let list = [msg, #{ a: #{ b: 3 } }, #{ other: 1 }];
+            let read = || field(msg, "a.b");
+            emit(#{
+                constant: field(FIXED, "a.b"),
+                temporary: field(#{ a: #{ b: 4 } }, "a.b"),
+                captured: read.call(),
+                method: msg.field("a.b"),
+                plucked: pluck(list, "a.b"),
+                plucked_from_a_call: pluck(list.filter(|m| "a" in m), "a.b"),
+                still_there: list.len(),
+                msg: msg,
+            });
+            "#,
+            json!({ "a": { "b": 2 } }),
+        )?;
+        assert_eq!(
+            out,
+            vec![vec![json!({
+                "constant": 1,
+                "temporary": 4,
+                "captured": 2,
+                "method": 2,
+                "plucked": [2, 3],
+                "plucked_from_a_call": [2, 3],
+                "still_there": 3,
+                "msg": { "a": { "b": 2 } },
+            })]]
+        );
+        Ok(())
+    }
 
     /// Bound to `fields::get`, so a dotted path means in a script what it means
     /// in a `filter`, a `reduce` or a `map` — including the rule that an exact
