@@ -14,6 +14,11 @@ history, not here.
 
 ## Unreleased
 
+### Changed
+
+- **`reduce` and `features` no longer slow down with the number of groups in a
+  batch.** Finding a message's group used to mean looking through all of them.
+
 ## 0.2.4 — 2026-10-31
 
 **Patch**: additions, fixes and dependency updates. Every config that loaded

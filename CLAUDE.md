@@ -1026,9 +1026,9 @@ load-bearing and none of them can be had by chaining reducers:
 - **`group_by` changes the cardinality**: one message per distinct key, emitted
   in **first-seen** order. First-seen rather than sorted because a reducer sits
   in a stream, and arrival order is the only order it has a claim to. Groups are
-  found by a linear scan of the keys — a batch holds a handful of distinct
-  values, and hashing would mean giving `serde_json::Value` a `Hash` it doesn't
-  have.
+  found through a hash index beside the list; `serde_json::Value`'s own `Hash`
+  agrees with its `Eq` (the two zeroes included), so don't render keys to text
+  for it.
 - **`on_missing` defaults to `error`**, which is the behaviour that was there
   before. A sum over "whichever messages happened to carry the field" is wrong
   in a way nothing downstream can see, so `skip` has to be asked for. A field
