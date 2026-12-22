@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use kayak_core::columns::ColumnType;
 use kayak_core::config::PostgresOutputConfig;
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_postgres::NoTls;
@@ -207,20 +208,27 @@ fn sql_type(column_type: ColumnType) -> &'static str {
     }
 }
 
-/// The placeholder a column's value is written as.
+/// How the `index`th column of the batch is read out of the insert's `r`.
 ///
-/// Every mapped value is bound as **text** and cast in the statement, which is
-/// why this is per-column rather than a bare `$n`. It is what keeps a decimal
-/// exact — the digits go across as they were written — and it hands the parsing
-/// of a timestamp or a uuid to the server, whose error about it is better than
-/// anything reimplemented here. The value has already been checked against the
-/// column's type, so the cast is a conversion and not a coercion.
-fn placeholder(index: usize, column_type: ColumnType) -> String {
+/// Every mapped value travels as **text** and is cast in the statement, which
+/// is why this is per-column. It is what keeps a decimal exact — the digits go
+/// across as they were written — and it hands the parsing of a timestamp or a
+/// uuid to the server, whose error about it is better than anything
+/// reimplemented here. The value has already been checked against the column's
+/// type, so the cast is a conversion and not a coercion.
+fn cast(index: usize, column_type: ColumnType) -> String {
     match column_type {
-        ColumnType::Text => format!("${index}::text"),
-        other => format!("${index}::text::{}", sql_type(other)),
+        ColumnType::Text => format!("r.c{index}"),
+        other => format!("r.c{index}::{}", sql_type(other)),
     }
 }
+
+/// The batch as the insert binds it: one array per column, all the same length.
+///
+/// Arrays rather than a `VALUES` list because the statement is then the same
+/// whatever the batch size, so it is prepared once, and because a `VALUES` list
+/// runs into the protocol's 65 535 parameters.
+type Columns = Vec<Vec<Option<String>>>;
 
 impl MappedTable {
     fn create_table_sql(&self, table: &Table) -> String {
@@ -286,18 +294,39 @@ impl MappedTable {
             .map(|column| column.name.quoted())
             .collect::<Vec<_>>()
             .join(", ");
-        let values = self
+        let mut values = Vec::new();
+        let mut arrays = Vec::new();
+        let mut aliases = Vec::new();
+        for (i, column) in (1..).zip(self.plan.columns()) {
+            values.push(cast(i, column.column_type));
+            arrays.push(format!("${i}::text[]"));
+            aliases.push(format!("c{i}"));
+        }
+        format!(
+            "INSERT INTO {table} ({names}) SELECT {values} FROM unnest({arrays}) AS r({aliases})",
+            table = table.quoted(),
+            values = values.join(", "),
+            arrays = arrays.join(", "),
+            aliases = aliases.join(", ")
+        )
+    }
+
+    /// The batch turned on its side, without the messages the mapping skips.
+    fn columns(&self, batch: &MessageBatch) -> Result<Columns> {
+        let mut columns: Columns = self
             .plan
             .columns()
             .iter()
-            .enumerate()
-            .map(|(i, column)| placeholder(i + 1, column.column_type))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "INSERT INTO {table} ({names}) VALUES ({values})",
-            table = table.quoted()
-        )
+            .map(|_| Vec::with_capacity(batch.len()))
+            .collect();
+        for message in batch {
+            if let Row::Values(values) = self.plan.row(message)? {
+                for (column, value) in columns.iter_mut().zip(values) {
+                    column.push(value);
+                }
+            }
+        }
+        Ok(columns)
     }
 }
 
@@ -322,10 +351,11 @@ impl Layout {
         }
     }
 
+    /// One statement for a batch of any size — see [`Columns`].
     fn insert_sql(&self, table: &Table) -> String {
         match self {
             Self::Payload => format!(
-                "INSERT INTO {table} (payload) VALUES ($1)",
+                "INSERT INTO {table} (payload) SELECT r.c1 FROM unnest($1::jsonb[]) AS r(c1)",
                 table = table.quoted()
             ),
             Self::Mapped(mapped) => mapped.insert_sql(table),
@@ -342,13 +372,49 @@ pub struct PostgresOutput {
     table: Table,
     layout: Layout,
     create_table: bool,
-    client: Option<tokio_postgres::Client>,
+    client: Option<Connected>,
     /// Paces reconnect attempts after the connection is lost — see `emit`.
     /// `init` never consults it, and does not need to: an
     /// output that can't reach its database at startup is retried by the run
     /// loop instead, on this same schedule — see
     /// `PipelineRuntime::init_outputs`.
     gate: Gate,
+}
+
+/// A connection and the insert prepared on it. Together, because a prepared
+/// statement belongs to the connection it was made on and has to go with it.
+struct Connected {
+    client: tokio_postgres::Client,
+    /// Prepared by the first batch rather than on connecting: the table may not
+    /// be there yet, and that is an insert's failure to report.
+    insert: Option<tokio_postgres::Statement>,
+}
+
+impl Connected {
+    fn new(client: tokio_postgres::Client) -> Self {
+        Self {
+            client,
+            insert: None,
+        }
+    }
+
+    /// Run the insert, preparing it if this connection hasn't yet.
+    async fn insert(&mut self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<()> {
+        let insert = match &self.insert {
+            Some(insert) => insert,
+            None => self.insert.insert(
+                self.client
+                    .prepare(sql)
+                    .await
+                    .context("failed to prepare the insert")?,
+            ),
+        };
+        self.client
+            .execute(insert, params)
+            .await
+            .context("failed to insert the batch")?;
+        Ok(())
+    }
 }
 
 impl PostgresOutput {
@@ -420,7 +486,7 @@ impl OutputDestination for PostgresOutput {
             match self.connect_client().await {
                 Ok(client) => {
                     self.gate.record_success();
-                    self.client = Some(client);
+                    self.client = Some(Connected::new(client));
                 }
                 Err(e) => {
                     self.gate.record_failure(now);
@@ -430,43 +496,44 @@ impl OutputDestination for PostgresOutput {
         }
         // as in the nats output: doing nothing here would look like the rows
         // were written
-        let client = self
+        let connected = self
             .client
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| anyhow!("postgres output is not connected; init() was not called"))?;
 
-        let statement = match client.prepare(&self.layout.insert_sql(&self.table)).await {
-            Ok(statement) => statement,
-            Err(e) => {
-                self.client = None;
-                self.gate.record_failure(Instant::now());
-                return Err(e)
-                    .with_context(|| format!("failed to prepare the insert for {}", self.describe()));
+        // The whole batch is one statement: one round trip and one commit
+        // however many rows it is, where a statement per row waited on both for
+        // each of them. It also makes a batch all or nothing, so one that is
+        // tried again leaves no rows behind from the first time.
+        let sql = self.layout.insert_sql(&self.table);
+        let result = match &self.layout {
+            Layout::Payload => {
+                if message_batch.is_empty() {
+                    return Ok(());
+                }
+                let payloads: Vec<&Value> = message_batch.iter().map(|m| &**m).collect();
+                connected.insert(&sql, &[&payloads]).await
+            }
+            Layout::Mapped(mapped) => {
+                let columns = mapped.columns(&message_batch).with_context(|| {
+                    format!("failed to map a message onto {}", self.table.quoted())
+                })?;
+                if columns.iter().all(Vec::is_empty) {
+                    return Ok(());
+                }
+                let params: Vec<&(dyn ToSql + Sync)> = columns
+                    .iter()
+                    .map(|column| column as &(dyn ToSql + Sync))
+                    .collect();
+                connected.insert(&sql, &params).await
             }
         };
-
-        for msg in message_batch.iter() {
-            let result = match &self.layout {
-                Layout::Payload => client.execute(&statement, &[&**msg]).await,
-                Layout::Mapped(mapped) => {
-                    let Row::Values(values) = mapped.plan.row(msg).with_context(|| {
-                        format!("failed to map a message onto {}", self.table.quoted())
-                    })?
-                    else {
-                        continue;
-                    };
-                    let params: Vec<&(dyn ToSql + Sync)> = values
-                        .iter()
-                        .map(|value| value as &(dyn ToSql + Sync))
-                        .collect();
-                    client.execute(&statement, &params).await
-                }
-            };
-            if let Err(e) = result {
-                self.client = None;
-                self.gate.record_failure(Instant::now());
-                return Err(e).with_context(|| format!("failed to insert a row into {}", self.describe()));
-            }
+        if let Err(e) = result {
+            self.client = None;
+            self.gate.record_failure(Instant::now());
+            return Err(e).with_context(|| {
+                format!("failed to write to {} in {}", self.table.quoted(), self.describe())
+            });
         }
         self.gate.record_success();
         Ok(())
@@ -491,7 +558,7 @@ impl OutputDestination for PostgresOutput {
             }
         }
 
-        self.client = Some(client);
+        self.client = Some(Connected::new(client));
         Ok(())
     }
 }
@@ -499,6 +566,7 @@ impl OutputDestination for PostgresOutput {
 #[cfg(test)]
 mod tests {
     use super::{Layout, Table};
+    use serde_json::json;
     use kayak_core::columns::{
         ColumnMapping, ColumnType, ExtraFieldPolicy, MissingColumnPolicy, TableIndex,
     };
@@ -563,7 +631,7 @@ mod tests {
         let (table, layout) = layout(&config(Vec::new()))?;
         assert_eq!(
             layout.insert_sql(&table),
-            r#"INSERT INTO "readings" (payload) VALUES ($1)"#
+            r#"INSERT INTO "readings" (payload) SELECT r.c1 FROM unnest($1::jsonb[]) AS r(c1)"#
         );
         assert!(
             layout
@@ -582,7 +650,7 @@ mod tests {
         let (table, layout) = layout(&config)?;
         assert_eq!(
             layout.insert_sql(&table),
-            r#"INSERT INTO "analytics"."readings" (payload) VALUES ($1)"#
+            r#"INSERT INTO "analytics"."readings" (payload) SELECT r.c1 FROM unnest($1::jsonb[]) AS r(c1)"#
         );
         Ok(())
     }
@@ -649,8 +717,42 @@ mod tests {
         ]))?;
         assert_eq!(
             layout.insert_sql(&table),
-            r#"INSERT INTO "readings" ("a", "b", "c") VALUES ($1::text, $2::text::NUMERIC, $3::text::JSONB)"#
+            r#"INSERT INTO "readings" ("a", "b", "c") SELECT r.c1, r.c2::NUMERIC, r.c3::JSONB FROM unnest($1::text[], $2::text[], $3::text[]) AS r(c1, c2, c3)"#
         );
+        Ok(())
+    }
+
+    /// The batch is bound column by column, and the columns have to stay in step:
+    /// a null holds its place, and a skipped message is missing from all of them.
+    #[test]
+    fn a_batch_is_turned_into_one_array_per_column() -> anyhow::Result<()> {
+        let (_, layout) = layout(&config(vec![
+            ColumnMapping {
+                on_missing: Some(MissingColumnPolicy::SkipRow),
+                ..column("a", ColumnType::Text)
+            },
+            column("b", ColumnType::Decimal),
+        ]))?;
+        let Layout::Mapped(mapped) = layout else {
+            panic!("a config with columns is a mapped layout");
+        };
+        let batch = crate::testing::batch(vec![
+            json!({ "a": "x", "b": 1.50 }),
+            json!({ "b": 2 }),
+            json!({ "a": "y" }),
+            json!({ "a": "z", "b": 3 }),
+        ]);
+        let text = |s: &str| Some(s.to_string());
+        assert_eq!(
+            mapped.columns(&batch)?,
+            [
+                vec![text("x"), text("y"), text("z")],
+                vec![text("1.5"), None, text("3")],
+            ]
+        );
+
+        let nothing_to_write = crate::testing::batch(vec![json!({ "b": 1 })]);
+        assert_eq!(mapped.columns(&nothing_to_write)?, [vec![], vec![]]);
         Ok(())
     }
 

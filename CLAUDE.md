@@ -234,7 +234,7 @@ Five decisions are load-bearing:
   returns `toString(field)` under `__kayak_cursor` (stripped before the row is
   handed on) and casts `{cursor:String}` to what `DESCRIBE` said. Text is the
   one representation every type round-trips exactly, and it is the output's
-  `$n::text::NUMERIC` rule read the other way. Don't replace it with typed
+  `r.cN::NUMERIC` rule read the other way. Don't replace it with typed
   binding.
 - **`page_size` bounds a read; only a short page starts the interval.** Full
   pages are fetched back to back, the interval counts from the end of a read,
@@ -558,15 +558,20 @@ DDL and placeholders. Keep new mapping work on the neutral side of that line —
 `Table` moved there when clickhouse needed it, which is the shape that question
 takes.
 
-Four properties are load-bearing:
+Five properties are load-bearing:
 
+- **A batch is one statement on postgres too** (`INSERT … SELECT … FROM
+  unnest($1::text[], …)`, one array per column), prepared once per connection.
+  A statement per row waited on a round trip and a commit for each. It makes a
+  batch all or nothing, which is what a retry under checkpointing needs, and
+  the arrays are what keep the statement the same at every batch size.
 - **Absent `columns` is byte-for-byte the old table** (`id`/`received_at`/
   `payload` jsonb), the same promise `batch_cap` and `envelope` make. `Layout`
   has the two arms for exactly this; `sensors_archive` in `example_config/` is
   the one that exercises it and must stay unmapped.
 - **Values are checked, never coerced** — `"12.5"` into a `float` is an error.
   But every value *travels* as text and is cast in the statement
-  (`$2::text::NUMERIC`), which is what keeps a number's own digits and hands
+  (`r.c2::NUMERIC`, out of a `text[]`), which is what keeps a number's own digits and hands
   timestamp/uuid parsing to the server. Don't "fix" that into driver-native
   binding: it would pull a type mapping into the neutral module and route
   decimals through f64.
@@ -602,7 +607,7 @@ ClickHouse being itself rather than a gap, and none of them worth erasing:
   input `buffer` matters more in front of this output than anywhere else, and
   why `Layout::body` builds the whole body before anything is sent.
 - **Values travel as `JSONCompactEachRow`**, which is the same division of labour
-  `$n::text::NUMERIC` buys on the postgres side, spelled the way this server
+  `r.cN::NUMERIC` buys on the postgres side, spelled the way this server
   spells it. `token()` decides which of the plan's checked texts is *already*
   JSON — that is an invariant of the **pair** of modules rather than of either
   half, which is why `every_column_type_produces_a_json_line` pins it by parsing

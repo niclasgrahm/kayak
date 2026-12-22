@@ -391,7 +391,7 @@ fn message_of(node: &NodeId, name: &str, value: &DataValue) -> Option<Value> {
 /// is `0.10000000149011612`, which is arithmetically right and reads as
 /// nonsense in a log line; a `Float` node holding `0.1` should say `0.1`, and
 /// the digits the source declared are the ones to keep. Same rule the postgres
-/// output's `$n::text::NUMERIC` cast follows.
+/// output's `r.cN::NUMERIC` cast follows.
 fn json_of(variant: &Variant) -> Option<Value> {
     let number = |n: Option<serde_json::Number>| Some(n.map_or(Value::Null, Value::Number));
     match variant {

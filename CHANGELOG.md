@@ -14,6 +14,16 @@ history, not here.
 
 ## Unreleased
 
+### Changed
+
+- **The `postgres` output writes a batch with one statement**, instead of one
+  per row, which is far faster for any batch bigger than a few rows. A batch is
+  now written whole or not at all. Before, the rows ahead of a refused one
+  stayed in the table and the rest of the batch was dropped; now none of them
+  are written. Under checkpointing, where a failed batch is tried again, that
+  means no duplicates of the rows that had gone in. Rows written together also
+  share one `received_at`.
+
 ## 0.2.4 — 2026-10-31
 
 **Patch**: additions, fixes and dependency updates. Every config that loaded
