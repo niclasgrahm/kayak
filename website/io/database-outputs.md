@@ -26,9 +26,12 @@ Without `columns`, the table has three columns: an `id`, a `received_at` and a
 The `table` name can include a schema (`analytics.readings`). It can contain
 only letters, digits and underscores.
 
-The output prepares one insert statement for each batch and runs it for each
-message. There is no transaction around the batch. If a row fails, the rows
-before it stay in the table, and the batch fails.
+The output writes each batch with one insert statement. A batch is written whole
+or not at all: if the server refuses one row, none of the rows in the batch are
+written, and the batch fails. Every row in a batch gets the same `received_at`.
+
+Larger batches are much faster, because the output waits for the server once for
+each batch. Use the input's [`buffer`](/pipelines/) or `max_batch` to make them.
 
 ## column mapping
 
@@ -70,7 +73,7 @@ values. For example, the string `"12.5"` in a `float` column fails the batch.
 - `date` takes a string such as `2026-08-10`.
 
 The postgres output sends each value as text and casts it in the statement
-(`$2::text::NUMERIC`). The server parses timestamps and uuids, and it reports
+(`r.c2::NUMERIC`). The server parses timestamps and uuids, and it reports
 malformed values.
 
 ### missing and extra fields

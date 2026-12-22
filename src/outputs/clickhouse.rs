@@ -20,7 +20,7 @@
 //!   postgres' `id`/`received_at` pair.
 //! - **Values travel as JSON, not as text with a cast.** `JSONCompactEachRow`
 //!   is the format, and the server parses each value against the column it
-//!   lands in — the same division of labour `$n::text::NUMERIC` buys on the
+//!   lands in — the same division of labour `r.cN::NUMERIC` buys on the
 //!   postgres side, spelled the way this server spells it. It keeps a decimal's
 //!   own digits for the same reason: the number's text goes across as the
 //!   plan produced it.

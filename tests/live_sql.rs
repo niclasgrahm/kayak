@@ -1,4 +1,4 @@
-//! The SQL inputs against the real servers in `docker-compose.yaml`.
+//! The SQL inputs, and the postgres output, against the real servers in `docker-compose.yaml`.
 //!
 //! Everything in `just test` is offline, on purpose, and these are the one
 //! exception: what a `row_to_json` renders, what `CAST({cursor:String} AS
@@ -16,8 +16,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use kayak::BuildCtx;
 use kayak::inputs::{BuildInput, Delivery, InputSource};
+use kayak::outputs::{BuildOutput, OutputDestination};
+use kayak_core::columns::{ColumnMapping, ColumnType, ExtraFieldPolicy};
 use kayak_core::config::{
-    ClickhouseInputConfig, EnvelopeConfig, PostgresInputConfig,
+    ClickhouseInputConfig, EnvelopeConfig, PostgresInputConfig, PostgresOutputConfig,
 };
 use kayak_core::connections::{
     ClickhouseConnection, ConnectionKind, Connections, PostgresConnection,
@@ -80,10 +82,20 @@ async fn pg_client() -> Result<tokio_postgres::Client> {
     Ok(client)
 }
 
-fn pg_input(poll: SqlPollConfig, envelope: Option<EnvelopeConfig>) -> Result<Box<dyn InputSource>> {
+/// Everything the postgres output does goes through `init` and `emit`, so that
+/// is all a test of it needs.
+async fn pg_output(config: PostgresOutputConfig) -> Result<Box<dyn OutputDestination>> {
     let mut pipelines = HashMap::new();
     let (events, _rx) = tokio::sync::broadcast::channel(4);
-    let connections: Connections = [(
+    let mut ctx = BuildCtx::new(&mut pipelines, "live".to_string(), events)
+        .with_connections(Arc::new(pg_connections()));
+    let mut output = config.build(&mut ctx)?;
+    output.init().await?;
+    Ok(output)
+}
+
+fn pg_connections() -> Connections {
+    [(
         "pg".to_string(),
         ConnectionKind::Postgres(PostgresConnection {
             host: "localhost".into(),
@@ -94,15 +106,172 @@ fn pg_input(poll: SqlPollConfig, envelope: Option<EnvelopeConfig>) -> Result<Box
         }),
     )]
     .into_iter()
-    .collect();
+    .collect()
+}
+
+fn pg_input(poll: SqlPollConfig, envelope: Option<EnvelopeConfig>) -> Result<Box<dyn InputSource>> {
+    let mut pipelines = HashMap::new();
+    let (events, _rx) = tokio::sync::broadcast::channel(4);
     let mut ctx = BuildCtx::new(&mut pipelines, "live".to_string(), events)
-        .with_connections(Arc::new(connections));
+        .with_connections(Arc::new(pg_connections()));
     ctx.envelope = envelope;
     PostgresInputConfig {
         connection: "pg".into(),
         poll,
     }
     .build(&mut ctx)
+}
+
+fn output_config(table: &str, columns: Vec<ColumnMapping>) -> PostgresOutputConfig {
+    PostgresOutputConfig {
+        connection: "pg".into(),
+        table: table.to_string(),
+        columns,
+        create_table: None,
+        primary_key: Vec::new(),
+        indexes: Vec::new(),
+        on_extra_fields: ExtraFieldPolicy::Ignore,
+    }
+}
+
+fn mapped(name: &str, column_type: ColumnType) -> ColumnMapping {
+    ColumnMapping {
+        name: name.to_string(),
+        column_type,
+        field: None,
+        message: false,
+        nullable: None,
+        on_missing: None,
+    }
+}
+
+fn messages(messages: Vec<Value>) -> Arc<Vec<Arc<Value>>> {
+    Arc::new(messages.into_iter().map(Arc::new).collect())
+}
+
+/// The table as json, in the order the rows were given their ids.
+async fn rows(client: &tokio_postgres::Client, table: &str, order_by: &str) -> Result<Vec<Value>> {
+    Ok(client
+        .query(&format!("SELECT to_jsonb(whole_row) FROM {table} whole_row ORDER BY {order_by}"), &[])
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+/// Every column type through the one statement a batch is: text on the wire,
+/// cast by the server, with the nulls and the row order intact.
+#[tokio::test]
+#[ignore = "needs docker compose up postgres"]
+async fn postgres_output_writes_a_batch_of_every_type() -> Result<()> {
+    let table = table_name("out_types");
+    let mut output = pg_output(output_config(
+        &table,
+        vec![
+            mapped("t", ColumnType::Text),
+            mapped("i", ColumnType::Integer),
+            mapped("big", ColumnType::Bigint),
+            mapped("f", ColumnType::Float),
+            mapped("d", ColumnType::Decimal),
+            mapped("b", ColumnType::Boolean),
+            mapped("ts", ColumnType::Timestamp),
+            mapped("day", ColumnType::Date),
+            mapped("u", ColumnType::Uuid),
+            mapped("j", ColumnType::Json),
+        ],
+    ))
+    .await?;
+    let uuid = "6f1c1f0e-8a52-4c8e-9a51-0a1d5a3c0b11";
+    output
+        .emit(messages(vec![
+            json!({
+                "t": "it's {\"quoted\", NULL}\\", "i": 7, "big": 9_007_199_254_740_993_i64,
+                "f": 21.5, "d": 0.1, "b": true, "ts": "2026-01-01T06:00:00+01:00",
+                "day": "2026-01-02", "u": uuid, "j": { "k": [1, null] },
+            }),
+            json!({ "t": "all null" }),
+            json!({ "t": "", "i": -1 }),
+        ]))
+        .await?;
+    // an empty batch, and then the prepared statement again
+    output.emit(messages(Vec::new())).await?;
+    output.emit(messages(vec![json!({ "t": "second" })])).await?;
+
+    let client = pg_client().await?;
+    let found = rows(&client, &table, "id").await?;
+    client.batch_execute(&format!("DROP TABLE {table}")).await?;
+
+    let texts: Vec<&Value> = found.iter().map(|row| &row["t"]).collect();
+    assert_eq!(texts, ["it's {\"quoted\", NULL}\\", "all null", "", "second"]);
+    let first = &found[0];
+    assert_eq!(first["i"], json!(7));
+    assert_eq!(first["big"], json!(9_007_199_254_740_993_i64));
+    assert_eq!(first["f"], json!(21.5));
+    assert_eq!(first["d"], json!(0.1));
+    assert_eq!(first["b"], json!(true));
+    assert_eq!(first["ts"], json!("2026-01-01T05:00:00+00:00"));
+    assert_eq!(first["day"], json!("2026-01-02"));
+    assert_eq!(first["u"], json!(uuid));
+    assert_eq!(first["j"], json!({ "k": [1, null] }));
+    for name in ["i", "big", "f", "d", "b", "ts", "day", "u", "j"] {
+        assert_eq!(found[1][name], Value::Null, "{name}");
+    }
+    assert_eq!(found[2]["i"], json!(-1));
+    Ok(())
+}
+
+/// Without `columns` the message is the row, and any JSON value is a message.
+#[tokio::test]
+#[ignore = "needs docker compose up postgres"]
+async fn postgres_output_writes_a_batch_of_payloads() -> Result<()> {
+    let table = table_name("out_payload");
+    let mut output = pg_output(output_config(&table, Vec::new())).await?;
+    let sent = vec![json!({ "a": [1, { "b": null }] }), json!("text"), json!(null), json!([1])];
+    output.emit(messages(sent.clone())).await?;
+
+    let client = pg_client().await?;
+    let found = rows(&client, &table, "id").await?;
+    client.batch_execute(&format!("DROP TABLE {table}")).await?;
+    let payloads: Vec<Value> = found.iter().map(|row| row["payload"].clone()).collect();
+    assert_eq!(payloads, sent);
+    Ok(())
+}
+
+/// A batch the server refuses a row of leaves nothing behind, which is what
+/// makes trying it again safe — and the output is still good for the next one.
+#[tokio::test]
+#[ignore = "needs docker compose up postgres"]
+async fn postgres_output_writes_a_batch_whole_or_not_at_all() -> Result<()> {
+    let table = table_name("out_atomic");
+    let mut config = output_config(&table, vec![mapped("k", ColumnType::Integer)]);
+    config.primary_key = vec!["k".to_string()];
+    let mut output = pg_output(config).await?;
+    output.emit(messages(vec![json!({ "k": 1 })])).await?;
+
+    let refused = output
+        .emit(messages(vec![json!({ "k": 2 }), json!({ "k": 1 }), json!({ "k": 3 })]))
+        .await;
+    let client = pg_client().await?;
+    let after_refusal = rows(&client, &table, "k").await?;
+
+    // the failure is followed by a backoff before the output dials again
+    let deadline = tokio::time::Instant::now() + READ;
+    while let Err(e) = output.emit(messages(vec![json!({ "k": 4 })])).await {
+        if tokio::time::Instant::now() > deadline {
+            return Err(e);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after_recovery = rows(&client, &table, "k").await?;
+    client.batch_execute(&format!("DROP TABLE {table}")).await?;
+
+    let Err(refused) = refused else {
+        panic!("a duplicate key was accepted");
+    };
+    assert!(format!("{refused:#}").contains("failed to insert the batch"), "{refused:#}");
+    assert_eq!(after_refusal, [json!({ "k": 1 })]);
+    assert_eq!(after_recovery, [json!({ "k": 1 }), json!({ "k": 4 })]);
+    Ok(())
 }
 
 struct PgTable {

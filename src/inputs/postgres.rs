@@ -6,7 +6,7 @@
 //! - **The server renders the rows.** Every query selects `row_to_json(q)`,
 //!   so the type matrix — what a `numeric`, a `timestamptz`, a `jsonb`, a
 //!   `bytea` look like as JSON — is postgres' own and not a list maintained
-//!   here. It is the mirror of the output's `$n::text::NUMERIC`: there the
+//!   here. It is the mirror of the output's `r.cN::NUMERIC`: there the
 //!   server parses, here the server prints, and in both directions a value's
 //!   digits are the server's.
 //! - **The watermark travels as text and is cast by the server.** A cursor
