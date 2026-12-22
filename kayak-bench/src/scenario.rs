@@ -38,6 +38,19 @@ pub enum Chain {
     /// which is the cost every streaming statistics transform shares. What it
     /// measures depends on the scenario's `keys`.
     Rolling,
+    /// The same `rolling` in a bucket with an idle timeout, which makes every
+    /// write also ask which keys have timed out. None ever do here.
+    RollingExpiring,
+    /// One `reduce` with an `avg` per `sensor_id`: what finding each message's
+    /// group costs. The scenario's `keys` is how many groups that is.
+    Reduce,
+    /// One `script` that emits the message it was given and nothing else. The
+    /// interpreter has next to nothing to do, so this is the cost of carrying a
+    /// message into a script and out again.
+    ScriptEmit,
+    /// One `script` that reads a nested field through `field` and writes one:
+    /// about the least a script anybody would write does.
+    ScriptField,
 }
 
 impl Chain {
@@ -51,7 +64,12 @@ impl Chain {
         match self {
             Self::None => 0,
             Self::Filter(n) => n,
-            Self::Map | Self::Rolling => 1,
+            Self::Map
+            | Self::Rolling
+            | Self::RollingExpiring
+            | Self::Reduce
+            | Self::ScriptEmit
+            | Self::ScriptField => 1,
         }
     }
 }
@@ -175,6 +193,32 @@ pub fn suite() -> Vec<Scenario> {
         Scenario::new("rolling1000", "the same window at a thousand keys")
             .chain(Chain::Rolling)
             .keys(1000),
+        // A batch carries at most one key per message, so these ask for batches
+        // as wide as the keys they are about. (`rolling1000` does not, and so
+        // rolls a hundred windows rather than a thousand. It keeps its name and
+        // its batch, because its recorded numbers are of that.)
+        Scenario::new(
+            "rolling_expiring1000",
+            "a thousand rolling windows in a bucket with an idle timeout",
+        )
+        .batch(1000)
+        .chain(Chain::RollingExpiring)
+        .keys(1000),
+        Scenario::new("reduce10", "an average per key, ten keys in a batch of a thousand")
+            .batch(1000)
+            .chain(Chain::Reduce)
+            .keys(10),
+        Scenario::new("reduce1000", "the same average with a key for every message")
+            .batch(1000)
+            .chain(Chain::Reduce)
+            .keys(1000),
+        Scenario::new("script_emit1", "a script that emits what it was given, one per batch")
+            .batch(1)
+            .chain(Chain::ScriptEmit),
+        Scenario::new("script_emit100", "the same script, a hundred per batch")
+            .chain(Chain::ScriptEmit),
+        Scenario::new("script_field100", "a script that reads one field and writes another")
+            .chain(Chain::ScriptField),
         Scenario::new("pipelines10", "ten pipelines at once").pipelines(10),
         Scenario::new("pipelines100", "a hundred pipelines at once").pipelines(100),
         Scenario::new("pipelines1000", "a thousand pipelines at once").pipelines(1000),
@@ -239,6 +283,10 @@ mod tests {
         assert_eq!(Chain::Filter(5).count(), 5);
         assert_eq!(Chain::Map.count(), 1);
         assert_eq!(Chain::Rolling.count(), 1);
+        assert_eq!(Chain::RollingExpiring.count(), 1);
+        assert_eq!(Chain::Reduce.count(), 1);
+        assert_eq!(Chain::ScriptEmit.count(), 1);
+        assert_eq!(Chain::ScriptField.count(), 1);
     }
 
     #[test]

@@ -29,9 +29,10 @@ use kayak::testing::{LoadInput, NullOutput, stub_config};
 use kayak::transforms::Transform;
 use kayak_core::config::{
     Condition, FilterTransformConfig, InputConfig, InputKind, NumericFilterOperatorKind,
-    PipelineConfig, TransformConfig, TransformKind,
+    PipelineConfig, ReduceTransformConfig, TransformConfig, TransformKind,
 };
 use kayak_core::mapping::{MapTransformConfig, Mapping};
+use kayak_core::script::{ScriptScope, ScriptSource, ScriptTransformConfig};
 use kayak_core::state::{PipelineState, StateBucketConfig, StateBuckets};
 use kayak_core::streaming::RollingTransformConfig;
 use tokio::sync::broadcast;
@@ -151,6 +152,16 @@ impl Graph {
     }
 }
 
+fn script(code: &str) -> TransformKind {
+    TransformKind::Script(ScriptTransformConfig {
+        source: ScriptSource::Inline {
+            code: code.to_string(),
+        },
+        scope: ScriptScope::Message,
+        max_operations: None,
+    })
+}
+
 /// Build the scenario's transform chain, through the config layer so that what
 /// is measured is the transform the server would have built.
 fn transforms(chain: Chain) -> Result<Vec<Box<dyn Transform>>> {
@@ -179,7 +190,7 @@ fn transforms(chain: Chain) -> Result<Vec<Box<dyn Transform>>> {
             keep: kayak_core::mapping::KeepPolicy::All,
             on_missing: kayak_core::mapping::MapMissingPolicy::Error,
         })],
-        Chain::Rolling => vec![TransformKind::Rolling(RollingTransformConfig {
+        Chain::Rolling | Chain::RollingExpiring => vec![TransformKind::Rolling(RollingTransformConfig {
             gate: kayak_core::streaming::Gate::default(),
             aggregations: vec![kayak_core::config::Aggregation {
                 function: kayak_core::config::ReduceFnKind::Avg,
@@ -192,6 +203,20 @@ fn transforms(chain: Chain) -> Result<Vec<Box<dyn Transform>>> {
             time: None,
             on_missing: kayak_core::config::MissingFieldPolicy::Error,
         })],
+        Chain::Reduce => vec![TransformKind::Reducer(ReduceTransformConfig {
+            aggregations: vec![kayak_core::config::Aggregation {
+                function: kayak_core::config::ReduceFnKind::Avg,
+                output: "value_avg".to_string(),
+                field: Some("value".to_string()),
+            }],
+            group_by: vec!["sensor_id".to_string()],
+            on_missing: kayak_core::config::MissingFieldPolicy::Error,
+            time: None,
+        })],
+        Chain::ScriptEmit => vec![script("emit(msg);")],
+        Chain::ScriptField => {
+            vec![script("msg.unit = field(msg, \"reading.unit\"); emit(msg);")]
+        }
     };
     let mut pipelines = HashMap::new();
     let (events, _rx) = broadcast::channel(EVENT_CHANNEL);
@@ -204,7 +229,8 @@ fn transforms(chain: Chain) -> Result<Vec<Box<dyn Transform>>> {
         "bench",
         StateBucketConfig {
             max_keys: Some(kayak_core::state::DEFAULT_MAX_KEYS),
-            idle_timeout_secs: None,
+            // far longer than a run, so nothing is ever actually dropped
+            idle_timeout_secs: matches!(chain, Chain::RollingExpiring).then_some(3600),
         },
     );
     let buckets = Arc::new(kayak::buckets::Buckets::from_config(&declared));
@@ -462,7 +488,15 @@ mod tests {
     /// it would fail loudly, which is exactly what this asserts it doesn't.
     #[tokio::test(flavor = "multi_thread")]
     async fn every_chain_runs_against_the_generated_message() {
-        for chain in [Chain::Filter(1), Chain::Filter(5), Chain::Map, Chain::Rolling] {
+        for chain in [
+            Chain::Filter(1),
+            Chain::Filter(5),
+            Chain::Map,
+            Chain::Rolling,
+            Chain::RollingExpiring,
+            Chain::ScriptEmit,
+            Chain::ScriptField,
+        ] {
             let mut s = scenario("batch100");
             s.chain = chain;
             let (counted, _) = match run(&s, WARMUP, WINDOW).await {
@@ -484,6 +518,27 @@ mod tests {
                 "the {chain:?} chain is meant to pass every message through, but ingested {} \
                  and emitted {}",
                 counted.ingested,
+                counted.emitted,
+            );
+        }
+    }
+
+    /// The reducing rows are named for how many groups they make, so that is how
+    /// many messages have to come out of each batch of a thousand.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reducing_scenario_makes_the_groups_it_is_named_for() {
+        for (name, groups) in [("reduce10", 10), ("reduce1000", 1000)] {
+            let s = scenario(name);
+            let (counted, _) = match run(&s, WARMUP, WINDOW).await {
+                Ok(r) => r,
+                Err(e) => panic!("running '{name}': {e:#}"),
+            };
+            assert_eq!(counted.errors, 0, "'{name}' failed");
+            // at most one batch is part way through at each end of the window
+            let passes = counted.ingested / s.batch_size as u64;
+            assert!(
+                passes > 0 && passes.abs_diff(counted.emitted / groups) <= 2,
+                "'{name}' made {} messages out of {passes} batches",
                 counted.emitted,
             );
         }
