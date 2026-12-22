@@ -1,7 +1,7 @@
 use anyhow::{Context, bail};
 use kayak_core::config::{Aggregation, MissingFieldPolicy, ReduceFnKind, ReduceTransformConfig};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
 use crate::{
@@ -124,10 +124,7 @@ impl ReduceTransform {
     /// Split a batch into its groups, in the order they were first seen.
     ///
     /// First-seen rather than sorted, because a reducer sits in a stream and
-    /// the order messages arrived in is the only order it has any claim to. A
-    /// linear scan of the keys is what does the lookup: a group count runs to
-    /// the handful of distinct values a batch holds, and hashing a `Vec<Value>`
-    /// would mean giving `Value` a `Hash` it doesn't have.
+    /// the order messages arrived in is the only order it has any claim to.
     fn group(&self, batch: &MessageBatch) -> anyhow::Result<Vec<Group>> {
         group_batch(batch, &self.group_by, self.on_missing)
     }
@@ -237,12 +234,15 @@ pub(crate) fn group_batch(
     }
 
     let mut groups: Vec<Group> = Vec::new();
-    for message in batch {
+    // Where each key's group is. Beside the list rather than instead of it, so
+    // the groups stay in first-seen order, and borrowed from the batch, so a
+    // message joining a group that is already there copies nothing.
+    let mut index: HashMap<Vec<&Value>, usize> = HashMap::new();
+    'messages: for message in batch {
         let mut key = Vec::with_capacity(group_by.len());
-        let mut complete = true;
         for name in group_by {
             if let Some(value) = present(message, name) {
-                key.push(value.clone());
+                key.push(value);
             } else {
                 // a message that can't be placed in a group can't be
                 // reduced at all, so this one is about the message rather
@@ -250,19 +250,18 @@ pub(crate) fn group_batch(
                 if on_missing == MissingFieldPolicy::Error {
                     bail!("group_by field '{name}' is missing from a message");
                 }
-                complete = false;
-                break;
+                continue 'messages;
             }
         }
-        if !complete {
-            continue;
-        }
-        match groups.iter_mut().find(|group| group.key == key) {
-            Some(group) => group.messages.push(Arc::clone(message)),
-            None => groups.push(Group {
-                key,
-                messages: vec![Arc::clone(message)],
-            }),
+        match index.entry(key) {
+            Entry::Occupied(at) => groups[*at.get()].messages.push(Arc::clone(message)),
+            Entry::Vacant(at) => {
+                groups.push(Group {
+                    key: at.key().iter().map(|value| (*value).clone()).collect(),
+                    messages: vec![Arc::clone(message)],
+                });
+                at.insert(groups.len() - 1);
+            }
         }
     }
     Ok(groups)
@@ -531,6 +530,77 @@ mod tests {
                 json!({"sensor": "a", "total": 2.0, "n": 1}),
             ]
         );
+        Ok(())
+    }
+
+    /// Which values are the same key is decided by JSON equality, whatever they
+    /// are: `1` and `1.0` and `"1"` are three keys, the two zeroes are one, and
+    /// an object is the same key however its fields were written down.
+    #[tokio::test]
+    async fn keys_are_told_apart_by_value() -> anyhow::Result<()> {
+        let mut config = config(vec![aggregation(ReduceFnKind::Count, None, "n")]);
+        config.group_by = vec!["k".to_string()];
+        let mut messages: Vec<Value> = [
+            json!(0.0),
+            json!(-0.0),
+            json!(0),
+            json!(1),
+            json!(1.0),
+            json!("1"),
+            json!(true),
+            json!([1, 2]),
+            json!([2, 1]),
+        ]
+        .into_iter()
+        .map(|k| json!({ "k": k }))
+        .collect();
+        for text in [r#"{"k":{"a":0.0,"b":2}}"#, r#"{"k":{"b":2,"a":-0.0}}"#] {
+            messages.push(serde_json::from_str(text)?);
+        }
+
+        let counts: Vec<(Value, Value)> = run(config, messages)
+            .await?
+            .into_iter()
+            .map(|out| (out["k"].clone(), out["n"].clone()))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                (json!(0.0), json!(2)),
+                (json!(0), json!(1)),
+                (json!(1), json!(1)),
+                (json!(1.0), json!(1)),
+                (json!("1"), json!(1)),
+                (json!(true), json!(1)),
+                (json!([1, 2]), json!(1)),
+                (json!([2, 1]), json!(1)),
+                (json!({ "a": 0.0, "b": 2 }), json!(2)),
+            ]
+        );
+        Ok(())
+    }
+
+    /// A group for nearly every message, which is what grouping a wide batch by
+    /// a machine id comes to: all of them, in the order they were first seen,
+    /// each with its own messages in it.
+    #[tokio::test]
+    async fn many_groups_keep_their_order_and_their_messages() -> anyhow::Result<()> {
+        const KEYS: u32 = 2_000;
+        let mut config = config(vec![aggregation(ReduceFnKind::Sum, Some("v"), "total")]);
+        config.group_by = vec!["k".to_string()];
+        // 7 shares no factor with KEYS, so this visits every key once, unsorted
+        let order: Vec<u32> = (0..KEYS).map(|i| i * 7 % KEYS).collect();
+        let messages = order
+            .iter()
+            .map(|k| json!({ "k": k, "v": k }))
+            .chain(order.iter().rev().map(|k| json!({ "k": k, "v": 1 })))
+            .collect();
+
+        let expected: Vec<Value> = order
+            .iter()
+            .map(|k| json!({ "k": k, "total": f64::from(k + 1) }))
+            .collect();
+        assert_eq!(run(config, messages).await?, expected);
         Ok(())
     }
 
