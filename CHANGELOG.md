@@ -14,6 +14,12 @@ history, not here.
 
 ## Unreleased
 
+### Changed
+
+- **Writing to a state bucket no longer gets slower as the bucket fills.** A
+  write to a bucket with an idle timeout, or a new key into a full one, used to
+  look at every key in it. What is dropped, and when, is unchanged.
+
 ## 0.2.4 — 2026-10-31
 
 **Patch**: additions, fixes and dependency updates. Every config that loaded

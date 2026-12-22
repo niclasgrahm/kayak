@@ -34,7 +34,7 @@
 //! of here and hold it over one.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::watch;
 
@@ -51,19 +51,95 @@ struct Entry {
     /// `Instant` rather than derived from it because the two answer different
     /// questions and neither can be turned into the other.
     updated_at: chrono::DateTime<chrono::Utc>,
+    /// Where this entry is in [`Entries::order`].
+    seq: u64,
+}
+
+/// The entries of one bucket, by key and by when they were last written.
+///
+/// The order is what keeps a write from costing more the more keys there are.
+/// Both bounds ask about the stalest entries — which have timed out, and which
+/// goes when the bucket is full — and a bucket is written once per message, so
+/// answering either by walking every key made one write cost the whole bucket.
+///
+/// The two maps always hold the same keys, which is why they are only changed
+/// together, in here. The key is an `Arc<str>` so that it is stored once.
+#[derive(Default)]
+struct Entries {
+    by_key: HashMap<Arc<str>, Entry>,
+    /// Keys by write number, so the first one is the stalest. A number rather
+    /// than the `Instant` because two writes can share an `Instant`.
+    order: BTreeMap<u64, Arc<str>>,
+    next_seq: u64,
+}
+
+impl Entries {
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    fn get(&self, key: &str) -> Option<&Entry> {
+        self.by_key.get(key)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Arc<str>, &Entry)> {
+        self.by_key.iter()
+    }
+
+    /// The entry under `key`, made if there is none, as the newest one.
+    fn touch(
+        &mut self,
+        key: &str,
+        updated: Instant,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> &mut Entry {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let key = self
+            .by_key
+            .get(key)
+            .and_then(|entry| self.order.remove(&entry.seq))
+            .unwrap_or_else(|| Arc::from(key));
+        self.order.insert(seq, Arc::clone(&key));
+        let entry = self.by_key.entry(key).or_insert_with(|| Entry {
+            values: BTreeMap::new(),
+            updated,
+            updated_at,
+            seq,
+        });
+        entry.updated = updated;
+        entry.updated_at = updated_at;
+        entry.seq = seq;
+        entry
+    }
+
+    /// The entry written longest ago.
+    fn stalest(&self) -> Option<&Entry> {
+        let (_, key) = self.order.first_key_value()?;
+        self.by_key.get(key)
+    }
+
+    /// Drop the entry written longest ago. `false` when there was none.
+    fn drop_stalest(&mut self) -> bool {
+        let Some((_, key)) = self.order.pop_first() else {
+            return false;
+        };
+        self.by_key.remove(&key);
+        true
+    }
 }
 
 /// One bucket's contents and the bounds on them.
 struct Bucket {
     config: StateBucketConfig,
-    entries: HashMap<String, Entry>,
+    entries: Entries,
 }
 
 impl Bucket {
     fn new(config: StateBucketConfig) -> Self {
         Self {
             config,
-            entries: HashMap::new(),
+            entries: Entries::default(),
         }
     }
 
@@ -76,18 +152,19 @@ impl Bucket {
 
     /// Drop what has timed out. Called before a write rather than on a timer —
     /// see the module docs on why there is no sweeper.
+    ///
+    /// Stalest first, stopping at the first entry that is still live: everything
+    /// after it was written later.
     fn expire(&mut self, now: Instant) {
         if self.config.idle_timeout().is_none() {
             return;
         }
-        let stale: Vec<String> = self
+        while self
             .entries
-            .iter()
-            .filter(|(_, entry)| self.expired(entry, now))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in stale {
-            self.entries.remove(&key);
+            .stalest()
+            .is_some_and(|entry| self.expired(entry, now))
+        {
+            self.entries.drop_stalest();
         }
     }
 
@@ -99,34 +176,24 @@ impl Bucket {
     /// about.
     fn make_room(&mut self) {
         while self.entries.len() >= self.config.max_keys() {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.updated)
-                .map(|(key, _)| key.clone())
-            else {
+            if !self.entries.drop_stalest() {
                 return;
-            };
-            self.entries.remove(&oldest);
+            }
         }
     }
 
-    fn remember(&mut self, key: &str, values: impl IntoIterator<Item = (String, Value)>) {
+    /// The entry a write to `key` happening now goes into, within both bounds.
+    fn touch(&mut self, key: &str) -> &mut Entry {
         let now = Instant::now();
         self.expire(now);
-        if !self.entries.contains_key(key) {
+        if self.entries.get(key).is_none() {
             self.make_room();
         }
-        let entry = self.entries.entry(key.to_string()).or_insert_with(|| Entry {
-            values: BTreeMap::new(),
-            updated: now,
-            updated_at: chrono::Utc::now(),
-        });
-        for (name, value) in values {
-            entry.values.insert(name, value);
-        }
-        entry.updated = now;
-        entry.updated_at = chrono::Utc::now();
+        self.entries.touch(key, now, chrono::Utc::now())
+    }
+
+    fn remember(&mut self, key: &str, values: impl IntoIterator<Item = (String, Value)>) {
+        self.touch(key).values.extend(values);
     }
 
     /// One remembered value, or `None` when there is nothing under that key —
@@ -263,7 +330,7 @@ impl Buckets {
             .entries
             .iter()
             .map(|(key, entry)| SnapshotEntry {
-                key: key.clone(),
+                key: key.to_string(),
                 values: entry.values.clone(),
                 updated_at: entry.updated_at,
             })
@@ -305,23 +372,27 @@ impl Buckets {
             let now = Instant::now();
             let wall = chrono::Utc::now();
             let timeout = bucket.config.idle_timeout();
-            bucket.entries.clear();
-            for entry in snapshot.entries {
-                let age = (wall - entry.updated_at).to_std().unwrap_or_default();
-                if timeout.is_some_and(|timeout| age >= timeout) {
-                    continue;
-                }
-                if bucket.entries.len() >= bucket.config.max_keys() {
-                    break;
-                }
-                bucket.entries.insert(
-                    entry.key,
-                    Entry {
-                        values: entry.values,
-                        updated: now.checked_sub(age).unwrap_or(now),
-                        updated_at: entry.updated_at,
-                    },
-                );
+            let mut live: Vec<(Instant, SnapshotEntry)> = snapshot
+                .entries
+                .into_iter()
+                .filter_map(|entry| {
+                    let age = (wall - entry.updated_at).to_std().unwrap_or_default();
+                    if timeout.is_some_and(|timeout| age >= timeout) {
+                        return None;
+                    }
+                    Some((now.checked_sub(age).unwrap_or(now), entry))
+                })
+                .collect();
+            // Stalest first, because a snapshot is in no order and the order
+            // they go in is the order they will be dropped in.
+            live.sort_by_key(|(updated, _)| *updated);
+            bucket.entries = Entries::default();
+            let max_keys = bucket.config.max_keys();
+            for (updated, entry) in live.into_iter().take(max_keys) {
+                bucket
+                    .entries
+                    .touch(&entry.key, updated, entry.updated_at)
+                    .values = entry.values;
             }
         }
         slot.changed.send_modify(|version| *version = version.wrapping_add(1));
@@ -425,18 +496,7 @@ impl Buckets {
         f: impl FnOnce(&mut Value) -> R,
     ) -> Option<R> {
         let out = self.with(bucket, |b| {
-            let now = Instant::now();
-            b.expire(now);
-            if !b.entries.contains_key(key) {
-                b.make_room();
-            }
-            let entry = b.entries.entry(key.to_string()).or_insert_with(|| Entry {
-                values: BTreeMap::new(),
-                updated: now,
-                updated_at: chrono::Utc::now(),
-            });
-            entry.updated = now;
-            entry.updated_at = chrono::Utc::now();
+            let entry = b.touch(key);
             let value = entry.values.entry(name.to_string()).or_insert(Value::Null);
             f(value)
         })?;
@@ -535,7 +595,7 @@ impl Buckets {
     pub fn contents(&self, name: &str) -> Option<BucketContents> {
         self.with(name, |bucket| {
             let keys = bucket.entries.len();
-            let mut entries: Vec<(&String, &Entry)> = bucket.entries.iter().collect();
+            let mut entries: Vec<(&Arc<str>, &Entry)> = bucket.entries.iter().collect();
             entries.sort_by(|(a_key, a), (b_key, b)| {
                 b.updated.cmp(&a.updated).then_with(|| a_key.cmp(b_key))
             });
@@ -543,7 +603,7 @@ impl Buckets {
                 .into_iter()
                 .take(MAX_ENTRIES_SHOWN)
                 .map(|(key, entry)| BucketEntry {
-                    key: key.clone(),
+                    key: key.to_string(),
                     values: entry.values.clone(),
                     updated_at: entry.updated_at.to_rfc3339(),
                 })
@@ -620,6 +680,115 @@ mod tests {
             "the third key evicted the stalest"
         );
         assert_eq!(buckets.update("nope", "a", "x", |_| ()), None);
+    }
+
+    /// The live keys of bucket `b`, stalest first — read off the write order,
+    /// after checking that it and the map agree about which keys there are.
+    fn stalest_first(buckets: &Buckets) -> Vec<String> {
+        buckets
+            .with("b", |bucket| {
+                let keys: Vec<String> =
+                    bucket.entries.order.values().map(ToString::to_string).collect();
+                assert_eq!(keys.len(), bucket.entries.len(), "the two maps disagree");
+                for (seq, key) in &bucket.entries.order {
+                    assert_eq!(
+                        bucket.entries.get(key).map(|entry| entry.seq),
+                        Some(*seq),
+                        "'{key}' is not where its entry says it is"
+                    );
+                }
+                keys
+            })
+            .unwrap_or_default()
+    }
+
+    /// Which key is dropped is decided by the last write and not the first,
+    /// however the write was made: a key kept busy through `update` outlives
+    /// one `remember` made later.
+    #[test]
+    fn rewriting_a_key_moves_it_to_the_back_of_the_queue() {
+        let buckets = buckets(StateBucketConfig {
+            max_keys: Some(3),
+            idle_timeout_secs: Some(3600),
+        });
+        for key in ["a", "b", "c"] {
+            buckets.remember("b", key, pairs("n", json!(key)));
+        }
+        buckets.update("b", "a", "n", |value| *value = json!("again"));
+        buckets.remember("b", "b", pairs("n", json!("again")));
+        assert_eq!(stalest_first(&buckets), ["c", "a", "b"]);
+
+        buckets.remember("b", "d", pairs("n", json!("d")));
+        assert_eq!(stalest_first(&buckets), ["a", "b", "d"], "'c' was the stalest");
+        buckets.remember("b", "e", pairs("n", json!("e")));
+        assert_eq!(stalest_first(&buckets), ["b", "d", "e"], "then 'a'");
+    }
+
+    /// Expiry stops at the first live key, so it has to have been past every
+    /// dead one by then — a rewritten key must not shelter the ones behind it.
+    #[tokio::test]
+    async fn a_write_drops_every_expired_key_and_no_live_one() {
+        let buckets = buckets(StateBucketConfig {
+            max_keys: None,
+            idle_timeout_secs: Some(1),
+        });
+        for key in ["busy", "idle_1", "idle_2"] {
+            buckets.remember("b", key, pairs("n", json!(1)));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        buckets.remember("b", "busy", pairs("n", json!(2)));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        buckets.remember("b", "new", pairs("n", json!(3)));
+
+        assert_eq!(stalest_first(&buckets), ["busy", "new"]);
+    }
+
+    /// A snapshot is in no order at all, so restoring one has to work out which
+    /// key is the stalest from when each was written.
+    #[test]
+    fn a_restored_bucket_drops_the_key_that_was_stalest_before() {
+        let config = StateBucketConfig {
+            max_keys: Some(3),
+            idle_timeout_secs: Some(3600),
+        };
+        let now = chrono::Utc::now();
+        let entry = |key: &str, age_secs: i64| SnapshotEntry {
+            key: key.to_string(),
+            values: [("v".to_string(), json!(key))].into_iter().collect(),
+            updated_at: now - chrono::Duration::seconds(age_secs),
+        };
+        let restored = buckets(config.clone());
+        assert!(restored.restore(
+            "b",
+            BucketSnapshot {
+                config,
+                entries: vec![entry("middle", 20), entry("newest", 1), entry("oldest", 60)],
+            }
+        ));
+        assert_eq!(stalest_first(&restored), ["oldest", "middle", "newest"]);
+
+        restored.remember("b", "after", pairs("v", json!(1)));
+        assert_eq!(stalest_first(&restored), ["middle", "newest", "after"]);
+    }
+
+    /// A revert carries the write order over with the contents.
+    #[test]
+    fn a_rebuilt_bucket_keeps_its_write_order() {
+        let mut declared = StateBuckets::new();
+        declared.insert(
+            "b",
+            StateBucketConfig {
+                max_keys: Some(2),
+                idle_timeout_secs: None,
+            },
+        );
+        let buckets = Buckets::from_config(&declared);
+        for key in ["a", "b", "a"] {
+            buckets.remember("b", key, pairs("n", json!(1)));
+        }
+        let rebuilt = buckets.rebuilt(&declared);
+        rebuilt.remember("b", "c", pairs("n", json!(1)));
+        assert_eq!(stalest_first(&rebuilt), ["a", "c"], "'b' was the stalest");
     }
 
     /// Keys are separate: that is the whole point of the key.
