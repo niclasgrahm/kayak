@@ -40,8 +40,8 @@ end-to-end throughput.
 | `watched` | 1 | 100 | 0 | 677.95M | 6.78M | 16M |
 
 The `rss` column uses decimal megabytes, as the tool prints it. The baseline
-has no rows for `rolling1` and `rolling1000`. Those scenarios are newer than the
-baseline, so `--compare` shows them as `new`.
+has no rows for the `rolling`, `reduce` and `script` scenarios. Those scenarios
+are newer than the baseline, so `--compare` shows them as `new`.
 
 ## what it measures {#what-it-measures-and-what-it-doesnt}
 

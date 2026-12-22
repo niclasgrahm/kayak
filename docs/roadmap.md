@@ -277,14 +277,10 @@ re-derive. See the [docs site](../website/) for how the finished parts behave, a
       appended, never trusted — cycles are named rather than recursed into, and
       the module count is capped. See "sharing code between scripts" in the
       guide.)
-- [ ] measure the `script` transform in `kayak-bench`. Nothing in the scenario
-      suite touches it, so the cost of the `Value` ↔ `Dynamic` walk against the
-      cost of the interpreter is currently an argument rather than a number.
-      Worth a row with an empty script (the walk alone) and one with a
-      field-touching script, at a couple of batch sizes. If the walk dominates,
-      the copy-on-write type the original entry described is the fix, and the
-      ergonomic cost of it is the thing to weigh. Note the scenario names are
-      the baseline's keys — adding rows is free, renaming existing ones is not.
+- [x] **measure the `script` transform in `kayak-bench`.** (done 2026-12-22:
+      `script_emit1`, `script_emit100` and `script_field100`. The walk between
+      `Value` and `Dynamic` was most of the cost, and most of that was the way
+      out copying each value to find out what type it was.)
 - [x] **an opcua input.** (done 2026-08-14: a subscription with a monitored item
       per node, one message per value change, nodes named or found by browsing.
       See "the opcua input" in `CLAUDE.md` and
