@@ -14,6 +14,14 @@ history, not here.
 
 ## Unreleased
 
+### Changed
+
+- **The `kafka` and `redis` outputs no longer wait for the broker between two
+  messages of a batch**, which makes both much faster for a batch of any size.
+  The order is unchanged. When kafka refuses a message, the ones behind it in
+  the batch may now have been written; before, they were never sent. The batch
+  fails either way.
+
 ## 0.2.4 — 2026-10-31
 
 **Patch**: additions, fixes and dependency updates. Every config that loaded

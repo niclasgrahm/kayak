@@ -11,6 +11,12 @@ use crate::{
     secrets::Resolved,
 };
 
+/// How many messages are sent before waiting for redis to answer.
+///
+/// Bounded because the client gives a whole pipeline the time it gives a single
+/// command to be answered, which a batch of any size at all could outlast.
+const MAX_PIPELINED: usize = 500;
+
 impl BuildOutput for RedisOutputConfig {
     fn build(self, ctx: &mut BuildCtx) -> anyhow::Result<Box<dyn OutputDestination>> {
         let server = ctx
@@ -84,16 +90,17 @@ impl OutputDestination for RedisOutput {
             anyhow::anyhow!("redis output is not connected; init() was not called")
         })?;
 
-        for msg in message_batch.iter() {
-            let payload =
-                serde_json::to_vec(msg).context("failed to serialize message for redis")?;
-            if let Err(e) = ::redis::AsyncCommands::publish::<_, _, ()>(
-                connection,
-                self.channel.clone(),
-                payload,
-            )
-            .await
-            .with_context(|| format!("failed to publish to redis channel '{}'", self.channel))
+        for messages in message_batch.chunks(MAX_PIPELINED) {
+            let mut publishes = ::redis::pipe();
+            for message in messages {
+                let payload =
+                    serde_json::to_vec(message).context("failed to serialize message for redis")?;
+                publishes.publish(self.channel.as_str(), payload).ignore();
+            }
+            if let Err(e) = publishes
+                .exec_async(connection)
+                .await
+                .with_context(|| format!("failed to publish to redis channel '{}'", self.channel))
             {
                 // dropping the connection here means the next `emit` re-dials
                 // through the same gated path rather than trusting a
@@ -109,6 +116,103 @@ impl OutputDestination for RedisOutput {
 
     async fn init(&mut self) -> anyhow::Result<()> {
         self.connection = Some(self.connect().await?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PIPELINED, RedisOutput};
+    use crate::{backoff::Gate, outputs::OutputDestination, testing::batch};
+    use anyhow::{Context, Result};
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    /// One command as redis is sent it: an array of length-prefixed strings.
+    async fn command(from: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<String>> {
+        async fn length(from: &mut (impl AsyncBufRead + Unpin)) -> Result<usize> {
+            let mut line = String::new();
+            from.read_line(&mut line).await?;
+            Ok(line.trim_start_matches(['*', '$']).trim_end().parse()?)
+        }
+        let mut words = Vec::new();
+        for _ in 0..length(from).await? {
+            let mut word = vec![0; length(from).await? + 2];
+            from.read_exact(&mut word).await?;
+            word.truncate(word.len() - 2);
+            words.push(String::from_utf8(word)?);
+        }
+        Ok(words)
+    }
+
+    /// A redis that keeps its answers back until it has been sent `expected`
+    /// messages, or as many as are sent before one answer is due. Returns the
+    /// messages in the order they came.
+    async fn withholding_redis(listener: TcpListener, expected: usize) -> Result<Vec<String>> {
+        let (mut stream, _) = listener.accept().await?;
+        let (read, mut write) = stream.split();
+        let mut read = BufReader::new(read);
+        let mut published = Vec::new();
+        let mut owed = 0;
+        while published.len() < expected {
+            let words = command(&mut read).await?;
+            if words[0] != "PUBLISH" {
+                write.write_all(b"+OK\r\n").await?;
+                continue;
+            }
+            assert_eq!(words[1], "events");
+            published.push(words[2].clone());
+            owed += 1;
+            if owed == MAX_PIPELINED || published.len() == expected {
+                write.write_all(":1\r\n".repeat(owed).as_bytes()).await?;
+                owed = 0;
+            }
+        }
+        // the client may still be reading the last of it
+        let _ = read.read_u8().await;
+        Ok(published)
+    }
+
+    async fn publish(messages: usize) -> Result<Vec<String>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("redis://{}", listener.local_addr()?);
+        let redis = tokio::spawn(withholding_redis(listener, messages));
+        let mut output = RedisOutput {
+            url: crate::secrets::resolve(
+                &url.as_str().into(),
+                &crate::testing::MapSecretStore::new("test", &[]),
+            )?,
+            channel: "events".to_string(),
+            connection: None,
+            gate: Gate::new(),
+        };
+        output.init().await?;
+        output
+            .emit(batch((0..messages).map(|n| json!(n)).collect()))
+            .await?;
+        drop(output);
+        tokio::time::timeout(Duration::from_secs(10), redis)
+            .await
+            .context("redis is still waiting for messages")??
+    }
+
+    /// Redis answers nothing here until it has the whole batch, so an output
+    /// that waited for each message's answer would never send the second.
+    #[tokio::test]
+    async fn a_batch_is_sent_without_waiting_for_each_message() -> Result<()> {
+        let expected: Vec<String> = (0..50).map(|n| n.to_string()).collect();
+        assert_eq!(publish(50).await?, expected);
+        Ok(())
+    }
+
+    /// A batch past the limit is several round trips, and still in order.
+    #[tokio::test]
+    async fn a_large_batch_is_sent_in_pieces() -> Result<()> {
+        let n = MAX_PIPELINED * 2 + 1;
+        let expected: Vec<String> = (0..n).map(|n| n.to_string()).collect();
+        assert_eq!(publish(n).await?, expected);
         Ok(())
     }
 }
