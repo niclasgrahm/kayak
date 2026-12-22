@@ -14,6 +14,11 @@ history, not here.
 
 ## Unreleased
 
+### Changed
+
+- **An open log on a busy card costs the browser less.** The payloads in it were
+  copied on every update.
+
 ## 0.2.4 — 2026-10-31
 
 **Patch**: additions, fixes and dependency updates. Every config that loaded

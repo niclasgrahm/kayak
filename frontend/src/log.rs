@@ -5,6 +5,7 @@
 
 use kayak_core::{EventPayload, Stage, UiEvent, truncate};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// How many entries a card keeps. Older ones are dropped from the front, so the
 /// log reads like a tail.
@@ -26,7 +27,12 @@ pub enum EntryKind {
         /// Compact JSON, at most [`MESSAGES_PER_BATCH`] of them. Compact rather
         /// than pretty because this is what the collapsed row shows; expanding
         /// one re-parses it.
-        messages: Vec<String>,
+        ///
+        /// Shared, because an entry is cloned every time the card redraws —
+        /// into the pass it belongs to and into the list on screen — and the
+        /// messages are the whole weight of it: up to two hundred kilobytes,
+        /// for each of the two hundred entries a log holds.
+        messages: Arc<[String]>,
         /// How many more the batch held. Zero for a batch that fit.
         dropped: usize,
     },
@@ -287,7 +293,7 @@ impl Log {
             EventPayload::Batch(preview) => {
                 self.rate.record(event.ts, preview.counted());
                 EntryKind::Batch {
-                    messages: preview.messages.clone(),
+                    messages: Arc::from(preview.messages.as_slice()),
                     dropped: preview.dropped(),
                 }
             }
@@ -673,11 +679,11 @@ mod tests {
         assert_eq!(
             entry.kind,
             EntryKind::Batch {
-                messages: vec![
+                messages: Arc::from([
                     r#"{"n":0}"#.to_string(),
                     r#"{"n":1}"#.to_string(),
                     r#"{"n":2}"#.to_string(),
-                ],
+                ]),
                 dropped: 0,
             }
         );
@@ -694,6 +700,22 @@ mod tests {
         assert_eq!(messages.len(), MESSAGES_PER_BATCH);
         assert_eq!(*dropped, 12);
         assert_eq!(log.entries()[0].message_count(), MESSAGES_PER_BATCH + 12);
+    }
+
+    /// Grouping the log runs on every update of a card that is being watched, so
+    /// it must not copy the payloads: the pass has the entry's own messages.
+    #[test]
+    fn grouping_the_log_shares_the_messages() {
+        let mut log = Log::default();
+        log.push(&batch_of(Stage::Input, 3));
+
+        let passes = log.passes();
+        let (EntryKind::Batch { messages: logged, .. }, EntryKind::Batch { messages: grouped, .. }) =
+            (&log.entries()[0].kind, &passes[0].entries[0].kind)
+        else {
+            panic!("expected a batch entry in both");
+        };
+        assert!(Arc::ptr_eq(logged, grouped));
     }
 
     /// Cutting mid-character would leave something that isn't a string, and the
@@ -830,7 +852,7 @@ mod tests {
                 EntryKind::Error("boom".to_string())
             } else {
                 EntryKind::Batch {
-                    messages: vec!["{}".to_string()],
+                    messages: Arc::from(["{}".to_string()]),
                     dropped: 0,
                 }
             },
