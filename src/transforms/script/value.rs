@@ -22,8 +22,8 @@
 //!   because a field that quietly became `null` is the kind of wrong nothing
 //!   downstream can see.
 
-use rhai::{Dynamic, Map};
-use serde_json::{Map as JsonMap, Number, Value};
+use rhai::{Dynamic, ImmutableString, Map};
+use serde_json::{Number, Value};
 
 /// A message on its way into a script.
 ///
@@ -33,7 +33,7 @@ pub fn to_dynamic(value: &Value) -> Dynamic {
         Value::Null => Dynamic::UNIT,
         Value::Bool(b) => Dynamic::from_bool(*b),
         Value::Number(n) => number_to_dynamic(n),
-        Value::String(s) => Dynamic::from(rhai::ImmutableString::from(s.as_str())),
+        Value::String(s) => Dynamic::from(ImmutableString::from(s.as_str())),
         Value::Array(items) => {
             let array: rhai::Array = items.iter().map(to_dynamic).collect();
             Dynamic::from_array(array)
@@ -69,44 +69,76 @@ fn number_to_dynamic(n: &Number) -> Dynamic {
 ///
 /// Fails on anything rhai can hold that a message cannot — see the module docs
 /// on why that is an error rather than a null.
+///
+/// The type is asked for before the value is, and arrays and maps are walked
+/// through a borrow. `value.clone().try_cast()` reads better and copies the
+/// whole subtree to answer the question, once per type tried and again at every
+/// level below — which cost more than running the script did.
 pub fn from_dynamic(value: &Dynamic) -> Result<Value, UnrepresentableValue> {
     if value.is_unit() {
         return Ok(Value::Null);
     }
-    if let Some(b) = value.clone().try_cast::<bool>() {
+    if let Ok(b) = value.as_bool() {
         return Ok(Value::Bool(b));
     }
-    if let Some(i) = value.clone().try_cast::<i64>() {
+    if let Ok(i) = value.as_int() {
         return Ok(Value::Number(i.into()));
     }
-    if let Some(f) = value.clone().try_cast::<f64>() {
+    if let Ok(f) = value.as_float() {
         // A NaN or an infinity has no JSON spelling at all. Naming it is worth
         // more than writing `null` into the field it came from.
         return Number::from_f64(f)
             .map(Value::Number)
             .ok_or_else(|| UnrepresentableValue::new("a number that is not finite"));
     }
-    if let Some(c) = value.clone().try_cast::<char>() {
+    if let Ok(c) = value.as_char() {
         return Ok(Value::String(c.to_string()));
     }
-    if let Some(s) = value.clone().try_cast::<rhai::ImmutableString>() {
+    if let Some(s) = value.read_lock::<ImmutableString>() {
         return Ok(Value::String(s.to_string()));
     }
-    if let Some(items) = value.clone().try_cast::<rhai::Array>() {
-        let mut out = Vec::with_capacity(items.len());
-        for item in &items {
-            out.push(from_dynamic(item)?);
-        }
-        return Ok(Value::Array(out));
+    if let Some(items) = value.read_lock::<rhai::Array>() {
+        return items
+            .iter()
+            .map(from_dynamic)
+            .collect::<Result<_, _>>()
+            .map(Value::Array);
     }
-    if let Some(fields) = value.clone().try_cast::<Map>() {
-        let mut out = JsonMap::with_capacity(fields.len());
-        for (key, value) in &fields {
-            out.insert(key.to_string(), from_dynamic(value)?);
-        }
-        return Ok(Value::Object(out));
+    if let Some(fields) = value.read_lock::<Map>() {
+        return fields
+            .iter()
+            .map(|(key, value)| Ok((key.to_string(), from_dynamic(value)?)))
+            .collect::<Result<_, _>>()
+            .map(Value::Object);
     }
     Err(UnrepresentableValue::new(value.type_name()))
+}
+
+/// The value at `field` in a message a script is holding, by the rule
+/// [`crate::fields::get`] follows: the literal key first, then the dotted path.
+///
+/// A second walk rather than a call to that one, because that one needs a
+/// [`Value`] and making it means converting the whole message to read a single
+/// field. `it_finds_what_fields_get_finds` is what holds the two together.
+///
+/// `None` for a field that isn't there and for one holding something a message
+/// can't.
+#[must_use]
+pub fn field_of(message: &Dynamic, field: &str) -> Option<Dynamic> {
+    fn walk<'a>(value: &Dynamic, mut path: impl Iterator<Item = &'a str>) -> Option<Dynamic> {
+        match path.next() {
+            Some(segment) => walk(value.read_lock::<Map>()?.get(segment)?, path),
+            None => from_dynamic(value).ok().as_ref().map(to_dynamic),
+        }
+    }
+
+    if message.read_lock::<Map>()?.contains_key(field) {
+        return walk(message, std::iter::once(field));
+    }
+    if !field.contains('.') {
+        return None;
+    }
+    walk(message, field.split('.'))
 }
 
 /// Something a script produced that is not a message.
@@ -240,5 +272,69 @@ mod tests {
             Value::String("x".to_string())
         );
         Ok(())
+    }
+
+    /// A variable a closure captured is *shared*: rhai keeps it behind a lock
+    /// from then on, and it is still an ordinary value to whoever wrote it.
+    #[test]
+    fn a_shared_value_comes_back_as_what_it_holds() -> Result<(), UnrepresentableValue> {
+        let message = serde_json::json!({
+            "n": 1, "f": 0.5, "ok": true, "s": "text", "none": null,
+            "list": [1, [2]], "map": { "x": { "y": 3 } },
+        });
+        let Some(fields) = message.as_object() else {
+            panic!("the message is an object");
+        };
+        let shared: Map = fields
+            .iter()
+            .map(|(key, value)| (key.as_str().into(), to_dynamic(value).into_shared()))
+            .collect();
+        let shared = Dynamic::from_map(shared).into_shared();
+
+        assert_eq!(from_dynamic(&shared)?, message);
+        assert_eq!(
+            field_of(&shared, "map.x.y").and_then(|y| y.as_int().ok()),
+            Some(3)
+        );
+        Ok(())
+    }
+
+    /// The two walks have to agree about every shape of question, or a path
+    /// would mean one thing in a `filter` and another in a script.
+    #[test]
+    fn it_finds_what_fields_get_finds() {
+        let message = serde_json::json!({
+            "plain": 1,
+            "none": null,
+            "a": { "b": { "c": [1, 2] }, "x": 5 },
+            "a.b": "the literal key",
+            "list": [{ "x": 1 }],
+        });
+        let dynamic = to_dynamic(&message);
+        for path in [
+            "plain", "none", "a", "a.b", "a.b.c", "a.x", "a.nope", "nope", "nope.x", "plain.x",
+            "list.x", "list.0", "", ".", "a.", ".a",
+        ] {
+            let found = field_of(&dynamic, path).map(|found| from_dynamic(&found));
+            assert_eq!(
+                found,
+                crate::fields::get(&message, path).cloned().map(Ok),
+                "'{path}'"
+            );
+        }
+        assert!(field_of(&Dynamic::from_int(1), "a").is_none());
+    }
+
+    /// Only the field that was asked about has to be something a message can
+    /// hold. Another one going wrong is reported when the message is emitted.
+    #[test]
+    fn a_field_is_found_beside_one_a_message_cannot_hold() {
+        let mut map = Map::new();
+        map.insert("ok".into(), Dynamic::from_int(1));
+        map.insert("bad".into(), Dynamic::from_float(f64::NAN));
+        let message = Dynamic::from_map(map);
+
+        assert_eq!(field_of(&message, "ok").and_then(|v| v.as_int().ok()), Some(1));
+        assert!(field_of(&message, "bad").is_none());
     }
 }
